@@ -1,0 +1,63 @@
+name: Sydney external watchdog
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Check only, do not reboot"
+        type: boolean
+        default: true
+permissions:
+  contents: read
+concurrency:
+  group: sydney-watchdog
+  cancel-in-progress: false
+jobs:
+  watchdog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Restore last-reboot state
+        uses: actions/cache/restore@v4
+        with:
+          path: .reboot-state
+          key: reboot-state-${{ github.run_id }}
+          restore-keys: |
+            reboot-state-
+      - name: Check heartbeat and reboot if stale
+        id: check
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ap-southeast-2
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+          AGE=$(curl -sf -m 20 https://chen-server-monitor.vercel.app/heartbeat-status | jq -r '.age_seconds')
+          echo "heartbeat age_seconds=$AGE"
+          if [ "$AGE" -le 360 ]; then
+            echo "healthy, nothing to do"
+            exit 0
+          fi
+          NOW=$(date +%s)
+          LAST=$(cat .reboot-state/last 2>/dev/null || echo 0)
+          if [ $((NOW - LAST)) -lt 1800 ]; then
+            echo "stale but auto-rebooted <30min ago, skipping"
+            exit 0
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "dry run: would reboot vpn-sydney now"
+            exit 0
+          fi
+          echo "heartbeat stale ${AGE}s, rebooting vpn-sydney"
+          aws lightsail reboot-instance --instance-name vpn-sydney --region ap-southeast-2
+          mkdir -p .reboot-state
+          date +%s > .reboot-state/last
+          echo "rebooted=true" >> "$GITHUB_OUTPUT"
+      - name: Save last-reboot state
+        if: steps.check.outputs.rebooted == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .reboot-state
+          key: reboot-state-${{ github.run_id }}
